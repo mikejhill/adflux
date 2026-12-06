@@ -13,6 +13,8 @@ jobs:
     # Repository and publisher setup must be completed before enabling releases.
     if: vars.RELEASES_ENABLED == 'true'
     runs-on: ubuntu-latest
+    # Holds RELEASE_APP_PRIVATE_KEY; its branch policy releases it only to runs on main.
+    environment: main
     permissions:
       contents: write
       actions: write
@@ -22,22 +24,32 @@ jobs:
       created: ${{ steps.release.outputs.release_created }}
       tag: ${{ steps.release.outputs.tag_name }}
     steps:
+      # Release identity: the owner's release App, so release PR events start every check.
+      - id: app-token
+        if: vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
       # Pushes made with GITHUB_TOKEN start no pull_request workflows, and GitHub holds
       # CodeQL for approval on such pull requests. Dispatching is allowed, and the
       # required CodeQL results for the release branch's head come from this run.
       - name: Start CI and CodeQL for release pull request
-        # With RELEASE_PLEASE_TOKEN set, the release PR already triggers them itself.
+        # With the App token, the release PR already triggers them itself.
         if: steps.release.outputs.prs_created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_JSON: ${{ steps.release.outputs.pr }}
-          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+          HAS_RELEASE_TOKEN: ${{ steps.app-token.outputs.token != '' }}
         run: |
           if [ "$HAS_RELEASE_TOKEN" = true ]; then exit 0; fi
           branch=$(jq -r '.headBranchName' <<< "$PR_JSON")

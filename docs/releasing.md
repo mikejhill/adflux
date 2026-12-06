@@ -19,9 +19,11 @@ from [Conventional Commits](https://www.conventionalcommits.org/) on `main` by
    commit message.
 2. On every push to `main`, the **Release** workflow opens or updates a release pull
    request titled `chore: release X.Y.Z`. It bumps the version in `pyproject.toml` and
-   `uv.lock` and updates `CHANGELOG.md`. Pushes made with the default token start no
-   pull-request workflows, so the workflow dispatches CI and CodeQL for the release
-   branch itself. A `RELEASE_PLEASE_TOKEN` secret is optional.
+   `uv.lock` and updates `CHANGELOG.md`. It acts as the owner's release GitHub App
+   (variable `RELEASE_APP_CLIENT_ID`, secret `RELEASE_APP_PRIVATE_KEY` in the `main`
+   environment), so the release pull request starts CI and CodeQL itself. Without the
+   App, pushes made with the default token start no pull-request workflows, and the
+   workflow dispatches CI and CodeQL for the release branch instead.
 3. Merging the release pull request tags `vX.Y.Z` and creates the GitHub release. The
    same workflow then:
    - runs the full CI suite against the release commit and refuses to publish a tag that
