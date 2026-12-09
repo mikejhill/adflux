@@ -2,22 +2,29 @@ name: Release
 on:
   push:
     branches: [main]
+  # On main: run Release Please. On a release tag
+  # (`gh workflow run release.yml --ref vX.Y.Z`): rebuild and publish that tag.
+  # A tag run uses the workflow stored at the tag, so this works only for tags
+  # created after this handoff was added.
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  # Who opens release PRs: app (the owner's release App), pat, or github-token.
+  RELEASE_IDENTITY: app
 concurrency:
-  group: release
+  # Tag runs get their own group, so a later push cannot replace a pending tag run.
+  group: ${{ github.ref_type == 'tag' && format('release-{0}', github.ref_name) || 'release' }}
   cancel-in-progress: false
 jobs:
   version:
     # Repository and publisher setup must be completed before enabling releases.
-    if: vars.RELEASES_ENABLED == 'true'
+    if: vars.RELEASES_ENABLED == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Holds RELEASE_APP_PRIVATE_KEY; its branch policy releases it only to runs on main.
     environment: main
     permissions:
       contents: write
-      actions: write
       pull-requests: write
       issues: write
     outputs:
@@ -34,30 +41,26 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
+      - name: Require the release identity
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          PAT: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+        run: |
+          case "$RELEASE_IDENTITY" in
+            app) [ -n "$APP_TOKEN" ] || { echo "::error::release App not configured: set RELEASE_APP_CLIENT_ID and RELEASE_APP_PRIVATE_KEY in environment main"; exit 1; } ;;
+            pat) [ -n "$PAT" ] || { echo "::error::RELEASE_PLEASE_TOKEN not configured in environment main"; exit 1; } ;;
+            github-token) ;;
+            *) echo "::error::RELEASE_IDENTITY must be app, pat, or github-token"; exit 1 ;;
+          esac
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
-          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-      # Pushes made with GITHUB_TOKEN start no pull_request workflows, and GitHub holds
-      # CodeQL for approval on such pull requests. Dispatching is allowed, and the
-      # required CodeQL results for the release branch's head come from this run.
-      - name: Start CI and CodeQL for release pull request
-        # With the App token, the release PR already triggers them itself.
-        if: steps.release.outputs.prs_created == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_JSON: ${{ steps.release.outputs.pr }}
-          HAS_RELEASE_TOKEN: ${{ steps.app-token.outputs.token != '' }}
-        run: |
-          if [ "$HAS_RELEASE_TOKEN" = true ]; then exit 0; fi
-          branch=$(jq -r '.headBranchName' <<< "$PR_JSON")
-          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
-          gh workflow run codeql.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
       # Opt-in: the release PR merges itself, as the release App, once its required
       # checks pass. A merge made with GITHUB_TOKEN would not start this workflow, so
-      # nothing would build the release; without the App this step only warns.
+      # nothing would build the release.
       - name: Arm auto-merge on the release PR
         if: vars.RELEASE_AUTO_MERGE == 'true'
         # Optional: a failure here must not fail the job that gates this run's release.
@@ -66,7 +69,6 @@ jobs:
           BOT_TOKEN: ${{ steps.app-token.outputs.token }}
           PR_JSON: ${{ steps.release.outputs.pr }}
         run: |
-          [ -z "$BOT_TOKEN" ] && { echo "::warning::RELEASE_AUTO_MERGE needs the release App"; exit 0; }
           export GH_TOKEN=$BOT_TOKEN
           repo=$GITHUB_REPOSITORY
           # Only the PR Release Please reported in this run; never guess.
@@ -76,41 +78,84 @@ jobs:
           method=$(gh api "repos/$repo" --jq 'if .allow_squash_merge then "--squash" elif .allow_rebase_merge then "--rebase" else "" end')
           [ -z "$method" ] && { echo "::warning::Neither squash nor rebase merging is enabled"; exit 0; }
           gh pr merge "$number" --repo "$repo" --auto "$method"
-  ci:
+  target:
     needs: version
-    if: needs.version.outputs.created == 'true'
+    if: >-
+      vars.RELEASES_ENABLED == 'true' && !cancelled() &&
+      ((needs.version.result == 'success' && needs.version.outputs.created == 'true') ||
+       (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write # hand off to a run from the tag
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+      deferred: ${{ steps.tag.outputs.deferred }}
+    steps:
+      - name: Resolve the release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CREATED: ${{ needs.version.outputs.tag }}
+        run: |
+          tag="${CREATED:-$GITHUB_REF_NAME}"
+          [[ "$tag" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::Not a release tag: $tag"; exit 1; }
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
+          # Publish only tags Release Please released; never consume a version for a bare tag.
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null || {
+            echo "::error::no GitHub release for $tag"; exit 1; }
+          {
+            echo "tag=$tag"; echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+          # Provenance names this run's commit. If the tag points elsewhere
+          # (another push landed first), rerun from the tag instead.
+          if [ "$sha" != "$GITHUB_SHA" ]; then
+            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+            echo "deferred=true" >> "$GITHUB_OUTPUT"
+          fi
+  ci:
+    needs: target
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.deferred != 'true' }}
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] -- portable local reuse
+    with:
+      # Exactly the commit the tag points at; the build job checks that too.
+      ref: ${{ needs.target.outputs.sha }}
     permissions:
       contents: read
   build:
-    needs: [version, ci]
+    needs: [target, ci]
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.ci.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ needs.version.outputs.tag }}
+          ref: ${{ needs.target.outputs.sha }}
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: false
-      # CI above tested this run's commit; publish only if the tag points at that commit.
+      # CI above tested the tag's commit; publish only if this checkout is that commit.
       - name: Require the tag to be the tested commit
+        env:
+          SHA: ${{ needs.target.outputs.sha }}
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA" || {
-            echo "::error::tag $(git rev-parse HEAD) is not the tested commit $GITHUB_SHA"; exit 1; }
+          test "$(git rev-parse HEAD)" = "$SHA" || {
+            echo "::error::checkout $(git rev-parse HEAD) is not the tested commit $SHA"; exit 1; }
       - run: uv sync --locked
       - run: uv build
       - run: uv run twine check --strict dist/*
       - name: Verify distribution and tag versions
         env:
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_TAG: ${{ needs.target.outputs.tag }}
         run: uv run python scripts/verify_dist.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
   publish:
-    needs: [version, build]
+    needs: [target, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -134,5 +179,18 @@ jobs:
       - name: Attach distributions
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.version.outputs.tag }}
-        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          TAG: ${{ needs.target.outputs.tag }}
+        # Identical files already attached are skipped; a different digest stops the run.
+        run: |
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets')
+          for f in dist/*; do
+            name=$(basename "$f")
+            digest=$(jq -r --arg n "$name" '.[] | select(.name == $n) | .digest // "missing"' <<< "$assets")
+            if [ -z "$digest" ]; then
+              gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY"
+            elif [[ "$name" == *.attestation ]]; then
+              : # signed per run, so a rerun's copy always differs; keep the first
+            elif [ "$digest" != "sha256:$(sha256sum "$f" | cut -d' ' -f1)" ]; then
+              echo "::error::$name is already attached with different contents ($digest)"; exit 1
+            fi
+          done

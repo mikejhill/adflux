@@ -21,13 +21,15 @@ from [Conventional Commits](https://www.conventionalcommits.org/) on `main` by
    request titled `chore: release X.Y.Z`. It bumps the version in `pyproject.toml` and
    `uv.lock` and updates `CHANGELOG.md`. It acts as the owner's release GitHub App
    (variable `RELEASE_APP_CLIENT_ID`, secret `RELEASE_APP_PRIVATE_KEY` in the `main`
-   environment), so the release pull request starts CI and CodeQL itself. Without the
-   App, pushes made with the default token start no pull-request workflows, and the
-   workflow dispatches CI and CodeQL for the release branch instead.
+   environment), so the release pull request starts CI and CodeQL itself. The App is
+   required: if no App token can be minted, the Release job fails with
+   `release App not configured`.
 3. Merging the release pull request tags `vX.Y.Z` and creates the GitHub release. The
    same workflow then:
-   - runs the full CI suite against the release commit and refuses to publish a tag that
-     points anywhere else,
+   - resolves the commit the tag points at; if a later push started this run, it hands
+     off to a new run from the tag (`gh workflow run release.yml --ref vX.Y.Z`),
+   - runs the full CI suite against the tagged commit and refuses to publish anything
+     else,
    - builds the sdist and wheel once and checks that their versions match the tag,
    - creates build-provenance attestations,
    - publishes to PyPI with trusted publishing (no API tokens),
