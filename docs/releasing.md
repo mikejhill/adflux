@@ -61,5 +61,10 @@ These are already configured; they are listed so they can be checked or restored
    method, using the PR title and body.
 5. **`pypi` environment**: deployment policy allows tags `v*`; every publish runs from a
    tag. To rerun a release, dispatch on its tag: `gh workflow run release.yml --ref vX.Y.Z`.
-6. **Release branch writer**: with `RELEASE_AUTO_MERGE` set to `true`, a ruleset lets only
-   the release App update `release-please--branches--*`.
+   This works only for tags whose `release.yml` has the `tags: ['v*']` trigger; a dispatch
+   on an older tag runs that tag's legacy workflow, so ship a new patch release instead.
+
+Before setting `RELEASE_AUTO_MERGE` to `true`, add a **Release branch writer** ruleset that
+lets only the release App update `release-please--branches--*`. Auto-merge checks the
+release PR's head only when it is armed; without the ruleset, a later push by any writer
+can merge.
