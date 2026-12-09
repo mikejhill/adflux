@@ -1,11 +1,12 @@
 name: Release
 on:
+  # On main: run Release Please, which tags a merged release PR as the release App.
+  # On a release tag: the App's tag push (or a recovery dispatch,
+  # `gh workflow run release.yml --ref vX.Y.Z`) builds and publishes exactly the
+  # tagged commit, which provenance names.
   push:
     branches: [main]
-  # On main: run Release Please. On a release tag
-  # (`gh workflow run release.yml --ref vX.Y.Z`): rebuild and publish that tag.
-  # A tag run uses the workflow stored at the tag, so this works only for tags
-  # created after this handoff was added.
+    tags: ['v*']
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,13 +14,13 @@ env:
   # Who opens release PRs: app (the owner's release App), pat, or github-token.
   RELEASE_IDENTITY: app
 concurrency:
-  # Tag runs get their own group, so a later push cannot replace a pending tag run.
-  group: ${{ github.ref_type == 'tag' && format('release-{0}', github.ref_name) || 'release' }}
+  # Main runs share one queue; each tag gets its own.
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 jobs:
   version:
     # Repository and publisher setup must be completed before enabling releases.
-    if: vars.RELEASES_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    if: vars.RELEASES_ENABLED == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Holds RELEASE_APP_PRIVATE_KEY; its branch policy releases it only to runs on main.
     environment: main
@@ -27,10 +28,15 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
-    outputs:
-      created: ${{ steps.release.outputs.release_created }}
-      tag: ${{ steps.release.outputs.tag_name }}
     steps:
+      # Every attempt, re-runs included: an older commit's run would write with that
+      # commit's workflow against today's main.
+      - name: Require the current main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)
+          [ "$tip" = "$GITHUB_SHA" ] || { echo "::error::main moved to $tip; run the workflow for that commit"; exit 1; }
       # Release identity: the owner's release App, so release PR events start every check.
       - id: app-token
         if: env.RELEASE_IDENTITY == 'app'
@@ -93,46 +99,41 @@ jobs:
           # Use a linear merge method the repository allows.
           method=$(gh api "repos/$repo" --jq 'if .allow_squash_merge then "--squash" elif .allow_rebase_merge then "--rebase" else "" end')
           [ -z "$method" ] && { echo "::warning::Neither squash nor rebase merging is enabled"; exit 0; }
-          gh pr merge "$number" --repo "$repo" --auto "$method"
+          # Arm only for the head this run saw. A writer's later push keeps auto-merge
+          # armed, so the "Release branch writer" ruleset lets only the App write it.
+          head=$(gh api "repos/$repo/pulls/$number" --jq .head.sha)
+          gh pr merge "$number" --repo "$repo" --auto --match-head-commit "$head" "$method"
   target:
-    needs: version
-    if: >-
-      vars.RELEASES_ENABLED == 'true' && !cancelled() &&
-      ((needs.version.result == 'success' && needs.version.outputs.created == 'true') ||
-       (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'))
+    # The App's tag push, or a recovery dispatch on the tag: github.sha is the tag's commit.
+    if: vars.RELEASES_ENABLED == 'true' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
-      actions: write # hand off to a run from the tag
       contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       sha: ${{ steps.tag.outputs.sha }}
-      deferred: ${{ steps.tag.outputs.deferred }}
     steps:
-      - name: Resolve the release tag
+      - name: Check the release tag
         id: tag
         env:
           GH_TOKEN: ${{ github.token }}
-          CREATED: ${{ needs.version.outputs.tag }}
         run: |
-          tag="${CREATED:-$GITHUB_REF_NAME}"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::Not a release tag: $tag"; exit 1; }
-          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
-          # Publish only tags Release Please released; never consume a version for a bare tag.
+          tag=$GITHUB_REF_NAME
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || { echo "::error::Not a release tag: $tag"; exit 1; }
+          # Catches mistakes; the tag rulesets are what keep tags to the App's.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
+          [ "$status" = ahead ] || [ "$status" = identical ] || {
+            echo "::error::tag $tag ($GITHUB_SHA) is not on main"; exit 1; }
+          # Publish only tags Release Please released; its release can trail the tag briefly.
+          for _ in $(seq 1 18); do
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 && break
+            sleep 10
+          done
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null || {
             echo "::error::no GitHub release for $tag"; exit 1; }
-          {
-            echo "tag=$tag"; echo "sha=$sha"
-          } >> "$GITHUB_OUTPUT"
-          # Provenance names this run's commit. If the tag points elsewhere
-          # (another push landed first), rerun from the tag instead.
-          if [ "$sha" != "$GITHUB_SHA" ]; then
-            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
-            echo "deferred=true" >> "$GITHUB_OUTPUT"
-          fi
+          { echo "tag=$tag"; echo "sha=$GITHUB_SHA"; } >> "$GITHUB_OUTPUT"
   ci:
     needs: target
-    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.deferred != 'true' }}
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] -- portable local reuse
     with:
       # Exactly the commit the tag points at; the build job checks that too.
@@ -141,7 +142,6 @@ jobs:
       contents: read
   build:
     needs: [target, ci]
-    if: ${{ !cancelled() && needs.target.result == 'success' && needs.ci.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -171,7 +171,6 @@ jobs:
           path: dist/
   publish:
     needs: [target, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
