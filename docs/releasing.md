@@ -24,10 +24,9 @@ from [Conventional Commits](https://www.conventionalcommits.org/) on `main` by
    environment), so the release pull request starts CI and CodeQL itself. The App is
    required: if no App token can be minted, the Release job fails with
    `release App not configured`.
-3. Merging the release pull request tags `vX.Y.Z` and creates the GitHub release. The
-   same workflow then:
-   - resolves the commit the tag points at; if a later push started this run, it hands
-     off to a new run from the tag (`gh workflow run release.yml --ref vX.Y.Z`),
+3. Merging the release pull request tags `vX.Y.Z` (as the App) and creates the GitHub
+   release. The App's tag push starts the **Release** workflow on the tag, which:
+   - checks that the tag is a SemVer tag on `main` with a GitHub release,
    - runs the full CI suite against the tagged commit and refuses to publish anything
      else,
    - builds the sdist and wheel once and checks that their versions match the tag,
@@ -58,4 +57,9 @@ These are already configured; they are listed so they can be checked or restored
 4. **Rulesets on `main`**: pull requests required for everyone with linear history and
    resolved conversations; the **CI passed** check required (owner may bypass through a
    pull request only); CodeQL merge protection with no bypass. Version tags `v*` are
-   immutable. Squash is the only merge method, using the PR title and body.
+   immutable, and only the release App may create them. Squash is the only merge
+   method, using the PR title and body.
+5. **`pypi` environment**: deployment policy allows tags `v*`; every publish runs from a
+   tag. To rerun a release, dispatch on its tag: `gh workflow run release.yml --ref vX.Y.Z`.
+6. **Release branch writer**: with `RELEASE_AUTO_MERGE` set to `true`, a ruleset lets only
+   the release App update `release-please--branches--*`.
