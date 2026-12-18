@@ -126,7 +126,10 @@ jobs:
           TAG: ${{ needs.target.outputs.tag }}
         # Identical files already attached are skipped; a different digest stops the run.
         run: |
-          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets')
+          # The tag endpoint hides drafts; `gh release view` finds them by id.
+          release_id=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          [ -n "$release_id" ] || { echo "::error::No release for $TAG"; exit 1; }
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '.assets')
           for f in dist/*; do
             name=$(basename "$f")
             digest=$(jq -r --arg n "$name" '.[] | select(.name == $n) | .digest // "missing"' <<< "$assets")
