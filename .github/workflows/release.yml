@@ -27,9 +27,6 @@ jobs:
     with:
       app-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
       auto-merge: ${{ vars.RELEASE_AUTO_MERGE == 'true' }}
-      # Releases are published at once (no draft), so the draft/tag-run config
-      # checks do not apply yet.
-      tag-run: false
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
@@ -38,7 +35,9 @@ jobs:
     if: vars.RELEASES_ENABLED == 'true' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      # A draft release is visible only with write access. This job checks
+      # out and runs nothing from the repository.
+      contents: write
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       sha: ${{ steps.tag.outputs.sha }}
@@ -114,23 +113,83 @@ jobs:
         with:
           name: dist
           path: dist/
+      # A rebuild can produce different bytes. Publish nothing if any file is already
+      # on PyPI or the GitHub release with other contents; identical files are skipped
+      # below, so a recovery run only fills in what is missing.
+      - name: Refuse files that differ from published ones
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.target.outputs.tag }}
+          SHA: ${{ needs.target.outputs.sha }}
+          PROJECT: adflux
+        run: |
+          now=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          [ "$now" = "$SHA" ] || { echo "::error::$TAG moved from $SHA to $now"; exit 1; }
+          # A failed upload can leave an empty `starter` asset; the attach step replaces it.
+          # The tag endpoint hides drafts; `gh release view` finds them by id.
+          release_id=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          [ -n "$release_id" ] || { echo "::error::No release for $TAG"; exit 1; }
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '[.assets[] | select(.state == "uploaded") | {name, digest}]')
+          code=$(curl -sS --max-time 30 -o "$RUNNER_TEMP/pypi.json" -w '%{http_code}' "https://pypi.org/pypi/$PROJECT/${TAG#v}/json")
+          case "$code" in
+            200) pypi=$(jq '[.urls[] | {name: .filename, digest: ("sha256:" + .digests.sha256)}]' "$RUNNER_TEMP/pypi.json") ;;
+            404) pypi='[]' ;;
+            *) echo "::error::PyPI returned HTTP $code for $PROJECT ${TAG#v}"; exit 1 ;;
+          esac
+          # PyPI must hold no wheel or sdist for this version that this build lacks.
+          extra=$(jq -r '.[].name' <<< "$pypi" | while read -r name; do
+            [ -e "dist/$name" ] || echo "$name"; done)
+          [ -z "$extra" ] || { echo "::error::PyPI already has files this build lacks: $extra"; exit 1; }
+          published=$(jq -s add <<< "$assets $pypi")
+          for f in dist/*.whl dist/*.tar.gz; do
+            name=$(basename "$f")
+            want="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            for have in $(jq -r --arg n "$name" '.[] | select(.name == $n) | .digest // "unknown"' <<< "$published"); do
+              [ "$have" = "$want" ] || {
+                echo "::error::$name is already published with other contents ($have); ship a new patch release"; exit 1; }
+            done
+          done
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
-      # Idempotent, so a rerun after a failed attachment does not fail on PyPI duplicates.
+      # Skips files PyPI already has, which the check above proved identical.
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
           skip-existing: true
+      # skip-existing does not compare bytes, so a file uploaded after the check above
+      # would pass silently. Attach nothing until PyPI serves exactly these files, no more.
+      - name: Require PyPI to serve these files
+        env:
+          TAG: ${{ needs.target.outputs.tag }}
+          PROJECT: adflux
+        run: |
+          want=$(for f in dist/*.whl dist/*.tar.gz; do
+            echo "$(basename "$f") sha256:$(sha256sum "$f" | cut -d' ' -f1)"; done | sort)
+          for attempt in 1 2 3 4 5 6; do
+            have=$(curl -sS --fail --max-time 30 "https://pypi.org/pypi/$PROJECT/${TAG#v}/json" |
+              jq -r '.urls[] | "\(.filename) sha256:\(.digests.sha256)"' | sort) || have=
+            [ "$have" = "$want" ] && exit 0
+            echo "Attempt $attempt: PyPI serves:"; echo "$have"
+            sleep 20
+          done
+          echo "::error::PyPI does not serve exactly these files:"; echo "$want"; exit 1
       - name: Attach distributions
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.target.outputs.tag }}
         # Identical files already attached are skipped; a different digest stops the run.
         run: |
-          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets')
+          # The tag endpoint hides drafts; `gh release view` finds them by id.
+          release_id=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          [ -n "$release_id" ] || { echo "::error::No release for $TAG"; exit 1; }
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq '.assets')
           for f in dist/*; do
             name=$(basename "$f")
-            digest=$(jq -r --arg n "$name" '.[] | select(.name == $n) | .digest // "missing"' <<< "$assets")
+            # Remove an empty placeholder left by a failed upload, then upload again.
+            for id in $(jq -r --arg n "$name" '.[] | select(.name == $n and .state != "uploaded") | .id' <<< "$assets"); do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+            done
+            digest=$(jq -r --arg n "$name" '.[] | select(.name == $n and .state == "uploaded") | .digest // "missing"' <<< "$assets")
             if [ -z "$digest" ]; then
               gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY"
             elif [[ "$name" == *.attestation ]]; then
@@ -139,3 +198,31 @@ jobs:
               echo "::error::$name is already attached with different contents ($digest)"; exit 1
             fi
           done
+
+  publish-release:
+    name: Publish the GitHub release
+    # Release Please creates the release as a draft; it goes public only after the
+    # files are attached and the registry has them.
+    needs: [publish]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          pre=false; [[ "$TAG" == *-* ]] && pre=true
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          case "$draft" in
+            true)
+              # make_latest=legacy: a late recovery of an older tag does not become Latest.
+              id=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
+                -F draft=false -F prerelease="$pre" -f make_latest=legacy > /dev/null ;;
+            false) echo "$TAG is already published" ;;
+            *) echo "::error::Could not read the release state of $TAG"; exit 1 ;;
+          esac
