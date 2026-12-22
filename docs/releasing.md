@@ -38,10 +38,10 @@ Before 1.0.0, breaking changes bump the minor version.
 
 | Commit | Example | Next version from 0.4.2 |
 | --- | --- | --- |
-| `fix:` / `perf:` / `docs:` | `fix: keep panel titles` | 0.4.3 |
+| `fix:` / `perf:` | `fix: keep panel titles` | 0.4.3 |
 | `feat:` | `feat: add the jira profile` | 0.5.0 |
 | `feat!:` / `BREAKING CHANGE:` | `feat!: new directive syntax` | 0.5.0 |
-| others | `ci:`, `chore:`, `test:` … | no release |
+| others | `docs:`, `ci:`, `chore:`, `test:` … | no release |
 
 To force a specific version, add a commit with a `Release-As: 1.0.0` footer.
 
