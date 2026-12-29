@@ -55,8 +55,8 @@ These are already configured; they are listed so they can be checked or restored
 3. **Actions may open pull requests**: Settings → Actions → General → Workflow
    permissions, with the default token read-only.
 4. **Rulesets on `main`**: pull requests required for everyone with linear history and
-   resolved conversations; the **CI passed** check required (owner may bypass through a
-   pull request only); CodeQL merge protection with no bypass. Version tags `v*` are
+   resolved conversations; the **CI passed** and **security / pass** checks required
+   (owner may bypass through a pull request only); CodeQL merge protection with no bypass. Version tags `v*` are
    immutable, and only the release App may create them. Squash is the only merge
    method, using the PR title and body.
 5. **`pypi` environment**: deployment policy allows tags `v*`; every publish runs from a
