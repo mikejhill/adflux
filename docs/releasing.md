@@ -62,7 +62,7 @@ These are already configured; they are listed so they can be checked or restored
    tag. To rerun a release, dispatch on its tag: `gh workflow run release.yml --ref vX.Y.Z`.
    This works only for tags whose `release.yml` has the `tags: ['v*']` trigger; a dispatch
    on an older tag runs that tag's legacy workflow, so ship a new patch release instead.
-   If CI failed for a passing reason, rerun CI's failed jobs, then the release's. If the
+   If CI failed for a temporary reason, rerun CI's failed jobs, then the release's. If the
    commit has no CI run, start one first: `gh workflow run ci.yml --ref vX.Y.Z`.
 
 Before setting `RELEASE_AUTO_MERGE` to `true`, add a **Release branch writer** ruleset that
