@@ -27,8 +27,7 @@ from [Conventional Commits](https://www.conventionalcommits.org/) on `main` by
 3. Merging the release pull request tags `vX.Y.Z` (as the App) and creates the GitHub
    release. The App's tag push starts the **Release** workflow on the tag, which:
    - checks that the tag is a SemVer tag on `main` with a GitHub release,
-   - runs the full CI suite against the tagged commit and refuses to publish anything
-     else,
+   - waits for `main`'s CI run on exactly the tagged commit, and stops unless it passed,
    - builds the sdist and wheel once and checks that their versions match the tag,
    - creates build-provenance attestations,
    - publishes to PyPI with trusted publishing (no API tokens),
@@ -63,6 +62,8 @@ These are already configured; they are listed so they can be checked or restored
    tag. To rerun a release, dispatch on its tag: `gh workflow run release.yml --ref vX.Y.Z`.
    This works only for tags whose `release.yml` has the `tags: ['v*']` trigger; a dispatch
    on an older tag runs that tag's legacy workflow, so ship a new patch release instead.
+   If CI failed for a passing reason, rerun CI's failed jobs, then the release's. If the
+   commit has no CI run, start one first: `gh workflow run ci.yml --ref vX.Y.Z`.
 
 Before setting `RELEASE_AUTO_MERGE` to `true`, add a **Release branch writer** ruleset that
 lets only the release App update `release-please--branches--*`. Auto-merge checks the
