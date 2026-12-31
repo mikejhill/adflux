@@ -5,20 +5,15 @@ on:
     types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
+  # Also the release's recovery path: it must run every test job.
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      ref:
-        description: Exact revision to validate for a release
-        type: string
-        required: false
 permissions:
   contents: read
 concurrency:
-  # github.workflow is the caller's name under workflow_call, so release CI ("Release-…")
-  # never shares a group with, or gets replaced by, ordinary CI on main ("CI-…").
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Each push to main gets its own group: a release waits for its commit's run, so
+  # a later push must not cancel or replace it.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 jobs:
   title:
     name: Conventional PR title
@@ -44,7 +39,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ inputs.ref || github.sha }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
